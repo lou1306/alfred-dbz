@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 
 import json
+import math
 import os
+import re
 import tempfile
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from sys import stderr, exit
 from os import environ
 
@@ -11,16 +15,24 @@ from pyzotero import zotero, zotero_errors
 import requests
 import click
 
-import anubis
 import localdb
 
-DBLP_URLS = [
-    "https://dblp.org",
-    "https://dblp.dagstuhl.de",
-    "https://dblp.uni-trier.de"
-]
+VERSION = "0.1.0"  # keep in step with pyproject.toml
 
+# Programs must use the API host; dblp.org is for people (Quick Look, links).
+DBLP_API = "https://api.dblp.org/v1"
 DBLP = "https://dblp.org"
+# Identifies the workflow to dblp, which allows identified apps more requests.
+APP_ID = f"alfred-dbz_{VERSION}"
+USER_AGENT = f"alfred-dbz/{VERSION} (+https://github.com/lou1306/alfred-dbz)"
+
+# (connect, read) seconds. Without these, a tarpitted or half-open DBLP
+# connection blocks the process forever: Alfred then shows no result and no
+# notification, and the wedged `uv run` process lingers for days.
+_TIMEOUT = (5, 10)
+
+_session = requests.Session()
+_session.headers["User-Agent"] = USER_AGENT
 
 _DEBOUNCE_FILE = os.path.join(tempfile.gettempdir(), "dblp_alfred_query")
 _DEBOUNCE_DELAY = 0.4  # seconds
@@ -39,25 +51,63 @@ def _debounce(query: str) -> bool:
         return True
 
 
-def fetch(path, params=None):
-    """Request `path` from each DBLP mirror in turn.
+class RateLimited(requests.HTTPError):
+    """DBLP answered 429 Too Many Requests."""
 
-    Returns (response, dblp_url) for the first mirror that answers with a
-    usable (non-HTML, 200) response. If none does, dblp_url is None and
-    response is the last one received, or None if every mirror raised.
-    """
-    response = None
-    for dblp_url in DBLP_URLS:
+    def __init__(self, response):
+        self.retry_after = _retry_after(response.headers)
+        super().__init__(
+            f"DBLP rate limit reached, try again in {_wait(self.retry_after)}",
+            response=response)
+
+
+def _retry_after(headers):
+    """Seconds to wait, from Retry-After or else the RateLimit header, or
+    None if neither says."""
+    value = headers.get("Retry-After", "").strip()
+    if value.isdigit():
+        return int(value)
+    if value:
         try:
-            candidate = anubis.get(f"{dblp_url}{path}", params)
-        except requests.RequestException as exc:
-            print(f"{dblp_url} unreachable: {exc}", file=stderr)
-            continue
-        response = candidate
-        if (response.status_code == 200
-                and "text/html" not in response.headers.get("Content-Type", "")):
-            return response, dblp_url
-    return response, None
+            when = parsedate_to_datetime(value)
+            return max(0, math.ceil(
+                (when - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError):
+            pass
+    # One item per window, e.g. '"10s";r=0;t=7, "day";r=590;t=49599': wait
+    # until every used-up window (r=0, nothing remaining) resets (t seconds).
+    waits = []
+    for item in headers.get("RateLimit", "").split(","):
+        fields = dict(re.findall(r"\b([rt])=(\d+)", item))
+        if fields.get("r") == "0" and "t" in fields:
+            waits.append(int(fields["t"]))
+    return max(waits, default=None)
+
+
+def _wait(seconds):
+    if seconds is None:
+        return "a few seconds"
+    seconds = max(seconds, 1)
+    if seconds < 90:
+        return f"{seconds} second{'s' if seconds != 1 else ''}"
+    if seconds < 90 * 60:
+        return f"{round(seconds / 60)} minutes"
+    return f"{round(seconds / 3600)} hours"
+
+
+def fetch(path, params=None):
+    """GET `path` from the DBLP API and return the 200 response.
+
+    Raises RateLimited on 429, requests.HTTPError on any other error status,
+    and requests.RequestException if DBLP cannot be reached. Never retries.
+    """
+    response = _session.get(
+        f"{DBLP_API}{path}", params={**(params or {}), "app": APP_ID},
+        timeout=_TIMEOUT)
+    if response.status_code == 429:
+        raise RateLimited(response)
+    response.raise_for_status()
+    return response
 
 
 def extract_text(node, join=True):
@@ -81,26 +131,19 @@ def get(key):
     except Exception as exc:
         print(f"Local lookup of {key} failed, trying DBLP: {exc}", file=stderr)
     print(f"Getting {key} from DBLP...", file=stderr)
-    response, dblp_url = fetch(f"/rec/{key}.xml")
-    if dblp_url is None:
-        status = response.status_code if response is not None else "no mirror reachable"
-        raise KeyError(f"{key} not found ({status}).")
-    return localdb.parse_record(response.text)
+    return localdb.parse_record(fetch(f"/rec/{key}.xml").text)
 
 
 def query_dblp(qry_string):
     print(f"Querying DBLP for {qry_string}...", file=stderr)
-    response, dblp_url = fetch(
-        "/search/publ/api", {"format": "json", "q": qry_string, "c": 10})
-    if dblp_url is None:
-        status = response.status_code if response is not None else "no mirror reachable"
-        raise Exception("DBLP request failed: {}".format(status))
-    hits = json.loads(response.text)["result"]["hits"]
+    # h is the number of hits; c is the number of completions.
+    response = fetch(
+        "/search/publ/api", {"format": "json", "q": qry_string, "h": 10})
+    hits = response.json()["result"]["hits"]
     total = int(hits["@total"])
     first = int(hits["@first"]) + 1
     last = first + int(hits["@sent"]) - 1
-    url = response.url
-    return [x["info"] for x in hits.get("hit", [])], total, first, last, url, dblp_url
+    return [x["info"] for x in hits.get("hit", [])], total, first, last
 
 
 def search_local(qry_string):
@@ -147,7 +190,7 @@ def group():
 @group.command()
 @click.argument("qry_string", required=True)
 def alfred_lookup(qry_string):
-    def fmt(hit, dblp_url=DBLP):
+    def fmt(hit):
         author_node = hit.get("authors", {}).get("author", [])
         if not isinstance(author_node, list):
             author_node = [author_node]
@@ -161,7 +204,8 @@ def alfred_lookup(qry_string):
             "title": hit["title"],
             "subtitle": f"{', '.join(authors)} ({venue})",
             "arg": hit["key"],
-            "quicklookurl": f"{dblp_url}/rec/bibtex/{hit['key']}",
+            # The human site, whichever source the hit came from.
+            "quicklookurl": f"{DBLP}/rec/bibtex/{hit['key']}",
             "icon": {"path": "dblp-logo.png"},
         }
 
@@ -190,8 +234,16 @@ def alfred_lookup(qry_string):
         return
 
     try:
-        infos, *_, dblp_url = query_dblp(qry_string)
-        print(json.dumps({"items": [fmt(hit, dblp_url) for hit in infos]}))
+        infos, *_ = query_dblp(qry_string)
+        print(json.dumps({"items": [fmt(hit) for hit in infos]}))
+    except RateLimited as exc:
+        print(json.dumps({"items": [{
+            "title": str(exc),
+            "subtitle": "dblp limits online requests; "
+                        "searches answered by the local copy do not count",
+            "valid": False,
+            "icon": {"path": "dblp-logo.png"},
+        }]}))
     except Exception as exc:
         print(json.dumps({"items": [{
             "uid": "0",
@@ -208,6 +260,9 @@ def add_to_zotero(key, silent):
         add_to_zotero_fn(key, silent)
     except SystemExit:
         raise
+    except RateLimited as exc:
+        print(f"Could not add {key} to Zotero: {exc}")
+        exit(1)
     except Exception as exc:
         print(f"Failed to add {key} to Zotero: {type(exc).__name__}: {exc}")
         exit(1)
@@ -242,6 +297,8 @@ def add_to_zotero_fn(key, silent):
         exit(1)
     try:
         info, dblp_type = get(key)
+    except RateLimited:
+        raise  # add_to_zotero reports it
     except Exception as e:
         print(f"Could not fetch {key} from DBLP: {type(e).__name__}: {e}")
         exit(1)
@@ -347,7 +404,7 @@ def cli(qry_string, skip_zotero, key):
     if not key:
         if not qry_string:
             qry_string = click.prompt("DBLP query")
-        infos, total, first, last, *_ = query_dblp(qry_string)
+        infos, total, first, last = query_dblp(qry_string)
         if infos:
             print(
                 "## DBLP search result ##",

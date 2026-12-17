@@ -43,6 +43,16 @@ The copy lives in Alfred's workflow data folder
 not in the workflow folder, so it is not synced with your Alfred preferences.
 Set `DBZ_DATA_DIR` to put it elsewhere.
 
+### Online access
+
+Online searches and imports use dblp's API at `https://api.dblp.org/v1`,
+where dblp asks programs to send their requests, and identify the workflow as
+`alfred-dbz_<version>`. Quick Look and the open/copy actions still show the
+dblp website. dblp limits API use: anonymous clients get 1 request per second
+and 600 per day, identified apps 2 per second with no daily cap. When a limit
+is reached, Alfred shows *DBLP rate limit reached* with how long to wait;
+retype the query after that. A local copy keeps most lookups off the API.
+
 ## Installing
 
 This workflow requires Python 3.10 or higher, with the following libraries: `click`, `PyZotero`, `requests`, `xmltodict` (see `requirements.txt`). You also need a Zotero account with an [API key](https://www.zotero.org/support/dev/web_api/v3/basics).
