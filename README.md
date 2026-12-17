@@ -22,14 +22,18 @@ and this workflow will search DBLP for papers that match the given query (by tit
 
 Searches and Zotero imports use a local copy of DBLP when one is installed, and
 only go online for what it cannot answer. To download the latest monthly DBLP
-dump and build the local copy, run:
+dump and build the local copy, open a terminal in the workflow folder
+(right-click the workflow in Alfred, then *Open in Terminal*) and run:
 
+    export UV_PROJECT_ENVIRONMENT="$HOME/Library/Application Support/Alfred/Workflow Data/com.github.lou1306.alfred-dbz/venv"
     uv run main.py update-db
 
-and re-run it whenever you want a newer copy; `--release YYYY-MM-DD` picks a
-specific release. A build takes about 6 minutes, uses up to half of your RAM,
-and needs about 25 GB of free disk space while it runs; afterwards the download
-and temporary files are deleted, and the local copy takes about 5.5 GB. The dump is published monthly by
+The first line makes uv reuse the workflow's Python environment instead of
+creating a second one in the workflow folder. Re-run the build whenever you
+want a newer copy; `--release YYYY-MM-DD` picks a specific release. A build
+takes about 6 minutes, uses up to half of your RAM, and needs about 25 GB of
+free disk space while it runs; afterwards the download and temporary files are
+deleted, and the local copy takes about 5.5 GB. The dump is published monthly by
 [Schloss Dagstuhl](https://drops.dagstuhl.de/entities/collection/10.4230/dblp.xml)
 under CC0. With a local copy installed:
 
@@ -43,18 +47,35 @@ The copy lives in Alfred's workflow data folder
 not in the workflow folder, so it is not synced with your Alfred preferences.
 Set `DBZ_DATA_DIR` to put it elsewhere.
 
+### Online access
+
+Online searches and imports use dblp's API at `https://api.dblp.org/v1`,
+where dblp asks programs to send their requests, and identify the workflow as
+`alfred-dbz_<version>`. Quick Look and the open/copy actions still show the
+dblp website. dblp limits API use: anonymous clients get 1 request per second
+and 600 per day, identified apps 2 per second with no daily cap. When a limit
+is reached, Alfred shows *DBLP rate limit reached* with how long to wait;
+retype the query after that. A local copy keeps most lookups off the API.
+
 ## Installing
 
-This workflow requires Python 3.10 or higher, with the following libraries: `click`, `PyZotero`, `requests`, `xmltodict` (see `requirements.txt`). You also need a Zotero account with an [API key](https://www.zotero.org/support/dev/web_api/v3/basics).
+You need [uv](https://docs.astral.sh/uv/) and a Zotero account with an
+[API key](https://www.zotero.org/settings/keys). uv installs Python 3.10 or
+higher and the workflow's dependencies by itself.
 
-1. Install Python 3.10 or higher
-2. Install the workflow
-3. Right-click on workflow, then "Open in Terminal"
-4. In Terminal: `pip3 install -r requirements.txt`
-5. Go back to Workflow screen, click on "Configure workflow and variables" (the *[x]* in the top-right corner)
-6. Insert the following values in the "Workflow Environment Variables" pane:
-  * `python3path`: path to your Python3 interpreter. You should be able to find it by typing `which python3` in a terminal window
-  * `ZOTEROID`, `ZOTEROKEY`: ID and API key of your Zotero account.
+1. Install uv, for example with `brew install uv`.
+2. Install the workflow.
+3. In Alfred, open the workflow and click *Configure workflow and variables*
+   (the *[x]* in the top-right corner). Set these environment variables:
+   * `UV_BIN`: the full path to uv, as printed by `which uv` in a terminal.
+     Alfred does not use your shell's `PATH`.
+   * `ZOTEROID`: your Zotero user ID, shown on the
+     [Zotero API keys page](https://www.zotero.org/settings/keys).
+   * `ZOTEROKEY`: a Zotero API key with write access to your library.
+4. Optionally, build a local copy of DBLP (see *Offline search*).
+
+The first search takes a little longer, because uv first sets up the workflow's
+Python environment in Alfred's workflow data folder.
 
 ## Acknowledgements
 
